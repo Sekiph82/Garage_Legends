@@ -9,9 +9,19 @@ Usage:
     python tools/check_design_docs.py                        # check design/ and TASKS.md
     python tools/check_design_docs.py --base-ref 197af95     # TASKS.md base for the diff rule
     python tools/check_design_docs.py --reference-dir DIR    # also compare the reference table
-                                                             # with locally fetched upstream
-                                                             # Level0N.unity files in DIR
+                                                             # with upstream Level0N.unity files
+                                                             # the caller supplies in DIR
     python tools/check_design_docs.py --self-test            # prove each rule rejects bad input
+
+Reference modes:
+- Default mode checks CONSISTENCY ONLY: the doc's reference table must match REFERENCE_FACTS
+  below, but those constants were transcribed from the same review that produced the doc, so
+  this mode does NOT independently verify the upstream values.
+- `--reference-dir DIR` mode parses the caller-supplied upstream scene files (for example
+  Level01.unity .. Level03.unity fetched read-only at daltonbr/Match3 026af1f) and compares the
+  doc table directly with the values parsed from those files, and also the constants. This
+  tool never downloads anything; provenance of the supplied files (commit, integrity) is the
+  caller's responsibility and is reported as such.
 
 Exit code 0 = all checks passed, 1 = at least one violation, 2 = usage/setup error.
 """
@@ -85,7 +95,41 @@ COPY_MARKERS = (
                r"(?:class|enum|void|int)\s+\w"),
     re.compile(r"\bguid:\s*[0-9a-fA-F]{8,}"),
     re.compile(r"\bfileID:\s*-?\d+"),
+    # Bare Unity asset GUID (exactly 32 hex digits; a 40-hex git SHA does not match).
+    re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32}(?![0-9A-Fa-f])"),
 )
+# Markdown indented code block: a line with 4+ leading spaces or a tab right after a blank line
+# (list continuations follow a non-blank line). Any indented line that looks like C# also fails.
+INDENTED_CODE_START = re.compile(r"(?:\A|\n[ \t]*\n)((?: {4,}|\t)\S[^\n]*)")
+INDENTED_LINE = re.compile(r"^(?: {4,}|\t)(\S.*)$", re.MULTILINE)
+# ASCII board grids: 3+ consecutive lines of single-character cells, e.g. "X . B ." or
+# "XX.B", or table rows whose cells are all single characters.
+GRID_LINE = re.compile(r"^\s*(?:[.#*+@xXoObB0-9_-](?:\s+|$)){4,}$|^\s*[.#*+@xXoObB_-]{4,}\s*$")
+GRID_TABLE_ROW = re.compile(r"^\s*\|(?:\s*\S\s*\|){4,}\s*$")
+MIN_GRID_LINES = 3
+
+# Monetization / tracking: any block naming one of these must also negate it.
+MONETIZATION_TERM = re.compile(
+    r"\bads\b|\badvert\w*|\brewarded\s+ad\b|\bad\s+(?:placement|network|unit)s?\b|\bIAP\b"
+    r"|\bin-app\s+purchas\w*|\btracking\b|\banalytics\b|\btelemetry\b|\bmonetization\b"
+    r"|\battribution\b", re.IGNORECASE)
+# Timed play: blocks about our levels must negate it; other blocks must be reference-only
+# (name a reference level) or negate it.
+TIMED_TERM = re.compile(
+    r"\btim(?:er|ed)\b|\bcountdown\b|\bclock\b|\btime\s+(?:limit|pressure|budget)\b"
+    r"|\b\d+[- ]seconds?\b", re.IGNORECASE)
+# "OFF" counts only in capitals (so "drop-off" is not a negation); "stays off" in any case.
+NEGATION = re.compile(r"(?i:\b(?:no|not|never|without|disabled|excluded)\b|\bstays?\s+off\b)"
+                      r"|\bOFF\b")
+OUR_LEVEL = re.compile(r"\bL[1-9]\b|\bGAR-G03-00[2-9]\b|Garage\s+Legends|\bour\s+levels?\b")
+REFERENCE_LEVEL = re.compile(r"\bLevel0[1-3]\b")
+
+# Completion claims in a TASKS.md note or a draft. No exceptions are stripped (fail closed).
+NOTE_CLAIM = re.compile(r"\b(?:PASS(?:ED)?|DONE|ACCEPTED|CLOSED|COMPLETE[D]?)\b", re.IGNORECASE)
+DOC_CLAIM = re.compile(
+    r"\b(?:(?:Claude\s+|independent\s+)?QA|audit(?:ed)?)\s+(?:PASS(?:ED)?|DONE|ACCEPTED)\b"
+    r"|\b(?:marked|is|now)\s+(?:PASS(?:ED)?|DONE|ACCEPTED)\b"
+    r"|\bGAR-G\d\d-\d{3}\s*(?::|is|=)?\s*(?:PASS(?:ED)?|DONE|ACCEPTED)\b")
 CODE_FENCE = re.compile(r"^```[^\n]*\n(.*?)^```", re.MULTILINE | re.DOTALL)
 CSHARP_KEYWORD = re.compile(
     r"\b(using|namespace|class|struct|enum|void|public|private|protected|static|override)\b")
@@ -204,6 +248,46 @@ def check_copy_and_layout(name: str, text: str) -> list[str]:
     match = SCENE_XY.search(text)
     if match:
         errors.append(f"{name}:{_line(text, match.start())}: scene-style x/y layout line")
+    match = INDENTED_CODE_START.search(text)
+    if match:
+        errors.append(f"{name}:{_line(text, match.start(1))}: indented code block")
+    for match in INDENTED_LINE.finditer(text):
+        body = match.group(1)
+        if CSHARP_KEYWORD.search(body) and re.search(r"[;{}]\s*$", body):
+            errors.append(f"{name}:{_line(text, match.start())}: indented line looks like C#")
+    run_start, run_len = 0, 0
+    lines = text.splitlines()
+    for number, line in enumerate(lines + [""], 1):
+        if GRID_LINE.match(line) or GRID_TABLE_ROW.match(line):
+            run_start = run_start if run_len else number
+            run_len += 1
+            continue
+        if run_len >= MIN_GRID_LINES:
+            errors.append(f"{name}:{run_start}: ASCII board grid ({run_len} lines); "
+                          "exact layouts must not be copied")
+        run_len = 0
+    return errors
+
+
+def check_policy_scope(name: str, text: str) -> list[str]:
+    """Ads/IAP/tracking must only appear negated; timed play must not be adopted."""
+    errors = []
+    for start, block in blocks(text):
+        if block.lstrip().startswith("#"):
+            continue
+        if MONETIZATION_TERM.search(block) and not NEGATION.search(block):
+            errors.append(f"{name}:{start}: ads/IAP/tracking mentioned without a negation "
+                          "(they stay OFF pending owner decision)")
+        if TIMED_TERM.search(block):
+            ours = OUR_LEVEL.search(block)
+            reference = REFERENCE_LEVEL.search(block)
+            if (ours or not reference) and not NEGATION.search(block):
+                errors.append(f"{name}:{start}: timed play adopted for our levels "
+                              "(Timed mode stays OFF, GAR-G12-011)")
+    claim = DOC_CLAIM.search(text)
+    if claim:
+        errors.append(f"{name}:{_line(text, claim.start())}: completion claim "
+                      f"('{claim.group(0)}')")
     return errors
 
 
@@ -252,8 +336,47 @@ def facts_from_scene(scene: str) -> dict:
             "blockers": blockers}
 
 
+def scene_kind(facts: dict) -> str | None:
+    if facts["seconds"] is not None:
+        return "Timer"
+    if facts["moves"] is not None and facts["target"] is not None:
+        return "Moves"
+    if facts["moves"] is not None:
+        return "Obstacle"
+    return None
+
+
+def check_doc_against_scenes(name: str, text: str, reference_dir: Path) -> list[str]:
+    """Compare the doc's reference table directly with caller-supplied upstream scenes,
+    without going through REFERENCE_FACTS (breaks the doc -> constants circularity)."""
+    rows = parse_reference_table(text)
+    if not rows:
+        return [f"{name}: missing REFERENCE-TABLE block"]
+    errors = []
+    for level, cells in sorted(rows.items()):
+        candidates = [p for p in reference_dir.iterdir() if p.name.endswith(f"{level}.unity")]
+        if len(candidates) != 1:
+            errors.append(f"{name}: upstream scene for {level} not supplied in {reference_dir}")
+            continue
+        facts = facts_from_scene(candidates[0].read_text(encoding="utf-8-sig"))
+        budget = (f"{facts['seconds']} seconds" if facts["seconds"] is not None
+                  else f"{facts['moves']} moves")
+        expected = {
+            "kind": scene_kind(facts), "board": f"{facts['x']}x{facts['y']}", "budget": budget,
+            "stars": "/".join(str(s) for s in facts["stars"]), "blockers": str(facts["blockers"]),
+        }
+        got = {"kind": cells[1], "board": cells[2], "budget": cells[3], "stars": cells[5],
+               "blockers": cells[6]}
+        for key in expected:
+            if got[key] != expected[key]:
+                errors.append(f"{name}: {level} {key} '{got[key]}' != upstream '{expected[key]}'")
+        if facts["target"] is not None and f">= {facts['target']}" not in cells[4]:
+            errors.append(f"{name}: {level} win condition lacks upstream target >= {facts['target']}")
+    return errors
+
+
 def check_against_upstream(reference_dir: Path) -> list[str]:
-    """Compare REFERENCE_FACTS with Level0N.unity files fetched beforehand (read-only)."""
+    """Compare REFERENCE_FACTS with Level0N.unity files the caller supplied (read-only)."""
     errors = []
     for level, (kind, board, budget, stars, blockers) in REFERENCE_FACTS.items():
         candidates = [p for p in reference_dir.iterdir() if p.name.endswith(f"{level}.unity")]
@@ -297,9 +420,10 @@ def check_tasks_diff(base: str, new: str, task_id: str = TASK_ID) -> list[str]:
         note = row[len(old):] if row.startswith(old) else row
         if "IMPLEMENTED_PARTIAL" not in note:
             errors.append(f"TASKS.md:{i + 1}: appended note must say IMPLEMENTED_PARTIAL")
-        if re.search(r"\bPASS\b(?!\))", note.replace("independent PASS", "").replace(
-                "QA PASS", "")):
-            errors.append(f"TASKS.md:{i + 1}: appended note must not claim PASS")
+        claim = NOTE_CLAIM.search(note)
+        if claim:
+            errors.append(f"TASKS.md:{i + 1}: appended note must not contain completion word "
+                          f"'{claim.group(0)}' (no exceptions; say BLOCKED/pending instead)")
     return errors
 
 
@@ -310,6 +434,7 @@ def check_text(name: str, text: str) -> list[str]:
     errors += check_licence(name, text)
     errors += check_engine_mapping(name, text)
     errors += check_copy_and_layout(name, text)
+    errors += check_policy_scope(name, text)
     if name.startswith(TASK_ID):
         errors += check_reference_table(name, text)
     return errors
@@ -343,11 +468,18 @@ def run(base_ref: str, reference_dir: Path | None) -> int:
             print(f"ERROR: reference dir not found: {reference_dir}", file=sys.stderr)
             return 2
         errors += check_against_upstream(reference_dir)
+        for path in files:
+            if path.name.startswith(TASK_ID):
+                errors += check_doc_against_scenes(path.name, path.read_text(encoding="utf-8"),
+                                                   reference_dir)
         checked_upstream = True
     for err in errors:
         print("FAIL", err)
-    print(f"checked {len(files)} design file(s), TASKS.md vs {base_ref}, "
-          f"upstream scenes {'compared' if checked_upstream else 'not compared'}; "
+    mode = ("reference table compared with caller-supplied upstream scenes "
+            "(file provenance is the caller's responsibility)" if checked_upstream else
+            "reference table checked for CONSISTENCY ONLY (upstream values NOT verified; "
+            "use --reference-dir)")
+    print(f"checked {len(files)} design file(s), TASKS.md vs {base_ref}; {mode}; "
           f"{len(errors)} violation(s)")
     return 1 if errors else 0
 
@@ -391,6 +523,36 @@ def self_test() -> int:
         ("reference value wrong", good.replace("| 14 moves |", "| 15 moves |", 1), True),
         ("reference target wrong", good.replace("score >= 50000", "score >= 40000"), True),
         ("reference table missing", good.replace("<!-- REFERENCE-TABLE:BEGIN -->", ""), True),
+        # Hardening (2026-12-14 QA follow-up): completion claims in the draft
+        ("doc claims Claude QA PASS", good + "\nThis draft got a Claude QA PASS.\n", True),
+        ("doc claims task DONE", good + "\nGAR-G03-001 is DONE.\n", True),
+        ("doc claims ACCEPTED", good + "\nThe note is now ACCEPTED.\n", True),
+        # ads / IAP / tracking
+        ("ads adopted", good + "\nShow rewarded ads after L2.\n", True),
+        ("IAP adopted", good + "\nOffer an IAP starter pack after the FTUE.\n", True),
+        ("tracking adopted", good + "\nEnable analytics tracking of tutorial drop-off.\n", True),
+        ("ads negated is fine", good + "\nThe FTUE shows no ads and no IAP offers.\n", False),
+        ("lowercase 'off' is not a negation", good + "\nTurn analytics on, then drop-off reports.\n", True),
+        # timed play
+        ("timer adopted for L3", good + "\nL3 uses a 60-second timer.\n", True),
+        ("countdown adopted for our levels",
+         good + "\nGarage Legends L4 adds a countdown clock.\n", True),
+        ("unattributed timed rule", good + "\nAdd a time limit to the first chapter.\n", True),
+        ("reference timer description is fine",
+         good + "\nLevel03 runs a clock as reference context.\n", False),
+        ("timed play negated is fine", good + "\nL3 has no timer; Timed stays OFF.\n", False),
+        # indented code, bare GUIDs, ASCII grids
+        ("indented code block", good + "\n\n    int moves = 14;\n", True),
+        ("indented C# line in list", good + "\n- note\n    private int moves;\n", True),
+        ("tab-indented block", good + "\n\n\tvar x = 1\n", True),
+        ("list continuation is fine", good + "\n- item one\n  continues here.\n", False),
+        ("bare 32-hex GUID", good + "\nAsset b7a68c654b9c3a44c9d3df16fa71210c here.\n", True),
+        ("40-hex git SHA is fine",
+         good + "\nSee 026af1f6663e8656e8d12616d4d5873c8a308aa0.\n", False),
+        ("ASCII grid spaced", good + "\nX . . B . .\n. X . . B .\nB . X . . .\n", True),
+        ("ASCII grid dense", good + "\nXX.B..\n.XB...\nB..X..\n", True),
+        ("ASCII grid table", good + "\n| X | . | B | . |\n| . | X | . | B |\n| B | . | X | . |\n", True),
+        ("two grid-like lines are fine", good + "\nX . . B\n. X . .\n", False),
     ]
     tasks_cases = [
         ("tasks: append-only note passes", good_tasks, False),
@@ -401,6 +563,13 @@ def self_test() -> int:
         ("tasks: note claims PASS", good_tasks.replace("IMPLEMENTED_PARTIAL", "IMPLEMENTED_PARTIAL, PASS"), True),
         ("tasks: note without IMPLEMENTED_PARTIAL", good_tasks.replace("IMPLEMENTED_PARTIAL", "DRAFT"), True),
         ("tasks: line added", good_tasks + "- [ ] extra\n", True),
+        ("tasks: note claims Claude QA PASS",
+         good_tasks.replace("checkbox intentionally", "Claude QA PASS; checkbox intentionally"), True),
+        ("tasks: note claims independent PASS",
+         good_tasks.replace("checkbox intentionally", "independent PASS; checkbox intentionally"), True),
+        ("tasks: note claims DONE", good_tasks.replace("checkbox intentionally", "DONE; checkbox intentionally"), True),
+        ("tasks: note claims accepted",
+         good_tasks.replace("checkbox intentionally", "accepted; checkbox intentionally"), True),
     ]
     failures = 0
     total = 0
@@ -424,6 +593,50 @@ def self_test() -> int:
     total += 1
     failures += 0 if ok else 1
     print(f"{'PASS' if ok else 'FAIL'} self-test: scene parser reads and detects tampering")
+    # --reference-dir mode: synthetic caller-supplied scenes in a temp dir (no download).
+    import tempfile
+    def scene(x, y, stars, moves=None, seconds=None, target=None, blockers=0):
+        pieces = "".join("  - type: 2\n    x: 0\n    y: 0\n" for _ in range(blockers))
+        body = f"  xDim: {x}\n  yDim: {y}\n  initialPieces:{' []' if not blockers else ''}\n{pieces}"
+        body += "--- !u!114 &2\n"
+        body += "".join(f"  score{i + 1}Star: {v}\n" for i, v in enumerate(stars))
+        if moves is not None:
+            body += f"  numMoves: {moves}\n"
+        if seconds is not None:
+            body += f"  timeInSeconds: {seconds}\n"
+        if target is not None:
+            body += f"  targetScore: {target}\n"
+        return body
+    true_scenes = {
+        "Level01": scene(6, 7, (15000, 18000, 21000), moves=14, target=15000),
+        "Level02": scene(9, 9, (10000, 20000, 30000), moves=15, blockers=9),
+        "Level03": scene(8, 8, (50000, 60000, 75000), seconds=90, target=50000),
+    }
+    dir_cases = [
+        ("reference-dir: matching scenes pass", true_scenes, good, False),
+        ("reference-dir: tampered upstream moves",
+         dict(true_scenes, Level01=true_scenes["Level01"].replace("numMoves: 14", "numMoves: 20")),
+         good, True),
+        ("reference-dir: tampered upstream blockers",
+         dict(true_scenes, Level02=scene(9, 9, (10000, 20000, 30000), moves=15, blockers=8)),
+         good, True),
+        ("reference-dir: doc and constants agree but upstream differs (circularity broken)",
+         dict(true_scenes, Level03=true_scenes["Level03"].replace("timeInSeconds: 90",
+                                                                 "timeInSeconds: 120")),
+         good, True),
+        ("reference-dir: missing scene file",
+         {k: v for k, v in true_scenes.items() if k != "Level02"}, good, True),
+    ]
+    for label, scenes, text, expect in dir_cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            for level, body in scenes.items():
+                (Path(tmp) / f"Assets_Scenes_{level}.unity").write_text(body, encoding="utf-8")
+            got = check_doc_against_scenes(name, text, Path(tmp))
+            got += check_against_upstream(Path(tmp))
+        ok = bool(got) == expect
+        total += 1
+        failures += 0 if ok else 1
+        print(f"{'PASS' if ok else 'FAIL'} self-test: {label} -> {len(got)} violation(s)")
     print(f"self-test: {total - failures}/{total} cases behaved as expected")
     return 1 if failures else 0
 
